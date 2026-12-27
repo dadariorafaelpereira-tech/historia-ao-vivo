@@ -953,13 +953,21 @@
               </div>
             </div>
             <button id="btn-gen-image" type="button" class="btn">
-              <span>🎨</span><span>Ilustrar agora</span>
+              <span>🎨</span><span>Ilustrar agora no servidor</span>
             </button>
             <button id="btn-demo" type="button" class="btn">
               <span id="demo-label">▶ Simular história</span>
             </button>
             <button id="btn-clear-text" type="button" class="btn btn-sm">Limpar fala</button>
             <span id="mic-status" class="muted"></span>
+          </div>
+
+          <div id="image-options" class="muted">
+            <label class="row">
+              <input id="auto-illustrate" type="checkbox" autocomplete="off" disabled />
+              <span>Ilustrar automaticamente com a API real</span>
+            </label>
+            <p style="margin:4px 0">Ao ilustrar, o servidor recebe a frase, a cena, o histórico recente e, no modo 2.1, a imagem anterior. No simulador, só o botão “Ilustrar agora no servidor” faz esse envio.</p>
           </div>
 
           <div>
@@ -1069,6 +1077,7 @@
       let lastAiImageDataUrl = null;
       let latestImageReqId = 0;
       let imageTypingTimer = null;
+      let modeChosen = false;
 
       let healthState = {
         ok: false,
@@ -1082,7 +1091,14 @@
 
       const el = (id) => document.getElementById(id);
 
+      function canAutoIllustrate() {
+        return visualMode !== "svg" && healthState.image_supported
+          && el("use-real-api").checked && el("auto-illustrate").checked;
+      }
+
       function updateVisualUI(announce = false) {
+        el("image-options").classList.toggle("hidden", visualMode === "svg");
+        el("auto-illustrate").disabled = !el("use-real-api").checked || !healthState.image_supported;
         el("btn-vis-nb2-lite").classList.toggle("active", visualMode === "nb2-lite");
         el("btn-vis-nb21").classList.toggle("active", visualMode === "nb21");
         el("btn-vis-svg").classList.toggle("active", visualMode === "svg");
@@ -1116,6 +1132,7 @@
         const nextSlot = activeAiSlot === "a" ? "b" : "a";
         const nextImg = el(`ai-img-${nextSlot}`);
         nextImg.onload = () => {
+          if (lastAiImageDataUrl !== dataUrl || visualMode === "svg") return;
           el("ai-stage-wrap").classList.remove("hidden");
           nextImg.classList.add("visible");
           prevImg.classList.remove("visible");
@@ -1188,7 +1205,7 @@
 
       async function generateSceneImage(phrase, { force = false } = {}) {
         const text = (phrase || "").trim();
-        if (!text || visualMode === "svg") return;
+        if (!text || visualMode === "svg" || (!force && !canAutoIllustrate())) return;
         if (!healthState.image_supported) {
           if (force) {
             el("mic-status").textContent = "⚠️ Geração de imagem requer servidor com GEMINI_API_KEY.";
@@ -1207,6 +1224,7 @@
         let refB64 = null;
         if (modelUsed === "nb21" && lastAiImageDataUrl) {
           refB64 = await downscaleDataUrlToJpegBase64(lastAiImageDataUrl, 512);
+          if (myImgId !== latestImageReqId || visualMode === "svg" || (!force && !canAutoIllustrate())) return;
         }
 
         const historyBefore = storyHistory.slice(-5);
@@ -1275,8 +1293,9 @@
         const badge = el("mode-badge");
         badge.classList.remove("badge-live", "badge-warn");
 
-        if (!healthState.ok) {
+        if (!healthState.ok || !el("use-real-api").checked) {
           badge.textContent = "Simulador local";
+          if (healthState.ok) el("backend-status").textContent = "API desativada. O simulador avalia as frases neste navegador.";
           return;
         }
 
@@ -1335,8 +1354,11 @@
                 stt_model: data.stt_model || "gemini-3.5-flash-lite",
               };
               const hasAny = healthState.jev_configured || healthState.gemini_configured;
-              el("use-real-api").checked = hasAny;
-              el("use-direct-audio").checked = Boolean(data.audio_supported);
+              // A detecção tardia não muda o modo escolhido ou um texto iniciado no simulador.
+              if (!modeChosen) {
+                el("use-real-api").checked = hasAny;
+                el("use-direct-audio").checked = Boolean(data.audio_supported);
+              }
               selectedProvider = data.default_provider === "jev" ? "jev" : "gemini";
               visualMode = healthState.image_supported ? "nb2-lite" : "svg";
               updateProviderUI(false);
@@ -1417,12 +1439,14 @@
         return str.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
       }
 
-      function lastMatchIndex(text, patterns) {
+      function lastMatchIndex(text, patterns, compareEnd = false) {
         let best = -1;
         for (const p of patterns) {
           const rx = new RegExp(p, "g");
           let m;
-          while ((m = rx.exec(text)) !== null) if (m.index > best) best = m.index;
+          while ((m = rx.exec(text)) !== null) {
+            best = Math.max(best, m.index + (compareEnd ? m[0].length : 0));
+          }
         }
         return best;
       }
@@ -1481,10 +1505,12 @@
         }
 
         const toggleEval = (onPat, offPat) => {
-          const on = lastMatchIndex(t, onPat);
-          const off = lastMatchIndex(t, offPat);
+          // “sem chuva” termina junto com “chuva”. A negação vence o empate,
+          // mas uma menção afirmativa posterior ainda pode religar o efeito.
+          const on = lastMatchIndex(t, onPat, true);
+          const off = lastMatchIndex(t, offPat, true);
           if (on < 0 && off < 0) return { action: "sem_mudanca", confidence: 0.9, p_ativar: 0.05, p_desativar: 0.05 };
-          if (off > on) return { action: "desativar", confidence: 0.94, p_ativar: 0.03, p_desativar: 0.94 };
+          if (off >= on) return { action: "desativar", confidence: 0.94, p_ativar: 0.03, p_desativar: 0.94 };
           return { action: "ativar", confidence: 0.95, p_ativar: 0.95, p_desativar: 0.02 };
         };
 
@@ -1803,12 +1829,14 @@
               throw new Error(detail);
             }
             result = await resp.json();
+            if (myReqId !== latestRequestId) return;
             el("mode-badge").classList.remove("badge-warn");
             el("mode-badge").classList.add("badge-live");
             el("mode-badge").textContent = result.mode === "jev"
               ? `Jev (${result.model || "jev-latest"})`
               : "Gemini Decision 1 ativo";
           } catch (err) {
+            if (myReqId !== latestRequestId) return;
             el("backend-status").textContent = `Erro no backend (${err.message}) — usando simulador local.`;
             el("mode-badge").textContent = "Simulador (fallback)";
             el("mode-badge").classList.remove("badge-live");
@@ -1826,7 +1854,7 @@
         el("latency-readout").textContent = result.server_ms ? `${ms} ms (${label}: ${result.server_ms} ms)` : `${ms} ms`;
         applyEvaluation(result);
 
-        if (triggerImage && visualMode !== "svg" && healthState.image_supported) {
+        if (triggerImage && result.mode !== "simulator" && canAutoIllustrate()) {
           const shouldDraw = !result.scene_visual_change
             || result.scene_visual_change.should_generate !== false
             || !lastAiImageDataUrl;
@@ -1837,19 +1865,18 @@
       }
 
       // Fila sequencial para áudio: nunca descarta uma frase válida quando você fala seguido
-      let audioQueue = [];
-      let audioUploading = false;
+      let audioSession = { queue: [], uploading: false };
 
       function enqueueAudioWav(wavBlob) {
         if (!wavBlob || wavBlob.size < 4000) return;
-        audioQueue.push(wavBlob);
-        if (!audioUploading) drainAudioQueue();
+        audioSession.queue.push(wavBlob);
+        if (!audioSession.uploading) drainAudioQueue(audioSession);
       }
 
-      async function drainAudioQueue() {
-        audioUploading = true;
-        while (audioQueue.length > 0) {
-          const blob = audioQueue.shift();
+      async function drainAudioQueue(session) {
+        session.uploading = true;
+        while (session.queue.length > 0) {
+          const blob = session.queue.shift();
           const providerAtSend = selectedProvider;
           const providerLabel = providerAtSend === "jev" ? "Jev" : "Gemini";
           requestCounter += 1;
@@ -1875,6 +1902,7 @@
               throw new Error(detail);
             }
             const result = await resp.json();
+            if (session !== audioSession) return;
             const ms = Math.round(performance.now() - t0);
 
             if (result.skipped) {
@@ -1898,7 +1926,7 @@
             if (result.transcript) {
               el("story-input").value = result.transcript;
               el("stage-caption").textContent = `🎙️ "${result.transcript}"`;
-              if (visualMode !== "svg" && healthState.image_supported) {
+              if (canAutoIllustrate()) {
                 const shouldDraw = !result.scene_visual_change
                   || result.scene_visual_change.should_generate !== false
                   || !lastAiImageDataUrl;
@@ -1911,20 +1939,34 @@
             }
             el("mic-status").textContent = wantListening ? "🎙️ Ouvindo... fale sua próxima frase" : "";
           } catch (err) {
+            if (session !== audioSession) return;
             el("mic-status").textContent = `⚠️ ${err.message}`;
             el("stage-caption").textContent = `⚠️ Erro ao enviar áudio: ${err.message}`;
           }
         }
-        audioUploading = false;
+        session.uploading = false;
+      }
+
+      function cancelImageRequest() {
+        clearTimeout(imageTypingTimer);
+        latestImageReqId += 1;
+        el("ai-gen-pill").classList.add("hidden");
+      }
+
+      function cancelPendingInput() {
+        clearTimeout(debounceTimer);
+        latestRequestId += 1;
+        cancelImageRequest();
       }
 
       function scheduleEvaluation(text, delay = 350) {
+        if (!text.trim()) { cancelPendingInput(); return; }
         clearTimeout(debounceTimer);
-        debounceTimer = setTimeout(() => evaluateText(text, { triggerImage: false }), delay);
         clearTimeout(imageTypingTimer);
-        if (visualMode !== "svg" && healthState.image_supported && text.trim().length >= 8) {
+        debounceTimer = setTimeout(() => evaluateText(text, { triggerImage: false }), delay);
+        if (canAutoIllustrate() && text.trim().length >= 8) {
           imageTypingTimer = setTimeout(() => {
-            evaluateText(text, { triggerImage: true });
+            if (canAutoIllustrate()) evaluateText(text, { triggerImage: true });
           }, 1250);
         }
       }
@@ -1993,8 +2035,16 @@
         enqueueAudioWav(wavBlob);
       }
 
-      function stopMic() {
-        if (wantListening && isSpeaking && speechBuffer.length > 2) {
+      function discardAudioQueue() {
+        // Uma resposta da sessão anterior não pode escrever na nova cena.
+        audioSession.queue.length = 0;
+        audioSession = { queue: [], uploading: false };
+      }
+
+      function stopMic({ discard = false } = {}) {
+        if (discard) {
+          discardAudioQueue();
+        } else if (wantListening && isSpeaking && speechBuffer.length > 2) {
           flushSpeechSegment(false);
         }
         wantListening = false;
@@ -2006,13 +2056,17 @@
         if (captureSource) { try { captureSource.disconnect(); } catch (_) {} captureSource = null; }
         if (captureCtx) { try { captureCtx.close(); } catch (_) {} captureCtx = null; }
         if (mediaStream) { mediaStream.getTracks().forEach((tr) => tr.stop()); mediaStream = null; }
-        if (recognition) { try { recognition.stop(); } catch (_) {} }
+        if (recognition) {
+          const previous = recognition;
+          recognition = null;
+          try { previous.stop(); } catch (_) {}
+        }
 
         el("vu-wrap").classList.add("hidden");
         el("vu-bar").style.width = "0%";
         el("btn-mic").classList.remove("mic-recording");
         el("mic-label").textContent = "Falar no microfone";
-        if (!audioUploading) el("mic-status").textContent = "";
+        if (!audioSession.uploading) el("mic-status").textContent = "";
       }
 
       async function startDirectAudioMic() {
@@ -2025,21 +2079,31 @@
         // Cria e ativa o AudioContext SINCRONAMENTE no toque (obrigatório no Safari do iPhone!)
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
         if (!AudioCtx) { startSpeechMic(); return; }
-        captureCtx = new AudioCtx();
-        captureCtx.resume().catch(() => {});
+        const ctx = new AudioCtx();
+        captureCtx = ctx;
+        ctx.resume().catch(() => {});
+        el("mic-label").textContent = "Cancelar microfone";
+        el("mic-status").textContent = "Aguardando permissão do microfone…";
 
         try {
-          mediaStream = await navigator.mediaDevices.getUserMedia({
+          const stream = await navigator.mediaDevices.getUserMedia({
             audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
           });
+          if (captureCtx !== ctx) {
+            stream.getTracks().forEach(track => track.stop());
+            return;
+          }
+          mediaStream = stream;
         } catch (err) {
-          el("mic-status").textContent = "Permissão de microfone negada (confira permissões do Safari/Chrome).";
+          if (captureCtx !== ctx) return;
           stopMic();
+          el("mic-status").textContent = "Permissão de microfone negada (confira permissões do Safari/Chrome).";
           return;
         }
 
-        if (captureCtx.state === "suspended") {
-          try { await captureCtx.resume(); } catch (_) {}
+        if (ctx.state === "suspended") {
+          try { await ctx.resume(); } catch (_) {}
+          if (captureCtx !== ctx) return;
         }
 
         wantListening = true;
@@ -2052,7 +2116,7 @@
         captureProcessor = captureCtx.createScriptProcessor(4096, 1, 1);
 
         captureProcessor.onaudioprocess = (ev) => {
-          if (!wantListening) return;
+          if (!wantListening || captureCtx !== ctx) return;
           const input = ev.inputBuffer.getChannelData(0);
           const copy = new Float32Array(input.length);
           copy.set(input);
@@ -2128,18 +2192,21 @@
         }
         stopDemo();
         wantListening = true;
-        recognition = new SpeechRecognition();
-        recognition.lang = "pt-BR";
-        recognition.continuous = true;
-        recognition.interimResults = true;
+        const current = new SpeechRecognition();
+        recognition = current;
+        current.lang = "pt-BR";
+        current.continuous = true;
+        current.interimResults = true;
 
-        recognition.onstart = () => {
+        current.onstart = () => {
+          if (recognition !== current) return;
           el("btn-mic").classList.add("mic-recording");
           el("mic-label").textContent = "Parar microfone";
           el("mic-status").textContent = "Ouvindo em pt-BR...";
         };
 
-        recognition.onresult = (event) => {
+        current.onresult = (event) => {
+          if (recognition !== current) return;
           let transcript = "";
           const startIdx = Math.max(0, event.results.length - 3);
           for (let i = startIdx; i < event.results.length; i++) {
@@ -2151,24 +2218,27 @@
           scheduleEvaluation(transcript, 320);
         };
 
-        recognition.onerror = (event) => {
+        current.onerror = (event) => {
+          if (recognition !== current) return;
           if (event.error === "no-speech" && wantListening) return;
+          stopMic();
           el("mic-status").textContent = event.error === "not-allowed"
             ? "Permissão de microfone bloqueada (use HTTPS no Safari/Chrome)."
             : `Microfone: ${event.error}`;
-          stopMic();
         };
 
-        recognition.onend = () => {
+        current.onend = () => {
+          if (recognition !== current) return;
           if (wantListening) {
-            try { recognition.start(); } catch (_) { stopMic(); }
+            try { current.start(); } catch (_) { stopMic(); }
           }
         };
 
-        try { recognition.start(); } catch (_) { stopMic(); }
+        try { current.start(); } catch (_) { stopMic(); }
       }
 
       function startMic() {
+        discardAudioQueue();
         if (el("use-real-api").checked && selectedProvider === "jev" && healthState.ok && !healthState.jev_configured) {
           el("mic-status").textContent = "⚠️ Adicione TYPESAFE_API_KEY no Cloud Run ou toque em ✦ Gemini.";
           el("stage-caption").textContent = "⚠️ Jev precisa da variável TYPESAFE_API_KEY no Cloud Run (ou troque para ✦ Gemini no topo).";
@@ -2200,7 +2270,8 @@
 
       function runDemo() {
         if (isDemoRunning) { stopDemo(); return; }
-        stopMic();
+        stopMic({ discard: true });
+        cancelPendingInput();
         storyState = { ...INITIAL_STATE };
         renderStage();
         isDemoRunning = true;
@@ -2248,6 +2319,7 @@
 
       ["nb2-lite", "nb21", "svg"].forEach((mode) => {
         el(`btn-vis-${mode}`).addEventListener("click", () => {
+          cancelImageRequest();
           visualMode = mode;
           updateVisualUI(true);
         });
@@ -2260,8 +2332,8 @@
             b.classList.toggle("active", b === btn)
           );
           const currentTxt = el("story-input").value.trim();
-          if (currentTxt && visualMode !== "svg" && healthState.image_supported) {
-            generateSceneImage(currentTxt, { force: true });
+          if (currentTxt && canAutoIllustrate()) {
+            generateSceneImage(currentTxt);
           }
         });
       });
@@ -2280,14 +2352,40 @@
         generateSceneImage(phrase, { force: true });
       });
 
-      el("btn-mic").addEventListener("click", () => wantListening ? stopMic() : startMic());
+      el("use-real-api").addEventListener("change", () => {
+        modeChosen = true;
+        cancelPendingInput();
+        stopMic({ discard: true });
+        el("auto-illustrate").checked = false;
+        updateProviderUI();
+        updateVisualUI();
+      });
+      el("use-direct-audio").addEventListener("change", () => {
+        modeChosen = true;
+        stopMic({ discard: true });
+      });
+      el("auto-illustrate").addEventListener("change", cancelImageRequest);
+
+      el("btn-mic").addEventListener("click", () => {
+        modeChosen = true;
+        if (wantListening || captureCtx) stopMic();
+        else startMic();
+      });
       el("btn-demo").addEventListener("click", runDemo);
       el("btn-clear-text").addEventListener("click", () => {
+        stopDemo();
+        cancelPendingInput();
+        if (!wantListening && audioSession.uploading) {
+          discardAudioQueue();
+          el("mic-status").textContent = "";
+        }
+        el("stage-caption").textContent = "Conte sua história...";
         el("story-input").value = "";
         el("story-input").focus();
       });
 
       el("story-input").addEventListener("input", (e) => {
+        modeChosen = true;
         stopDemo();
         const val = e.target.value;
         el("stage-caption").textContent = val || "Conte sua história...";
@@ -2297,6 +2395,7 @@
       document.querySelectorAll(".phrase-btn").forEach((btn) => {
         btn.addEventListener("click", () => {
           stopDemo();
+          cancelPendingInput();
           const phrase = btn.getAttribute("data-phrase");
           el("story-input").value = phrase;
           evaluateText(phrase, { triggerImage: true });
@@ -2305,12 +2404,8 @@
 
       el("btn-reset").addEventListener("click", () => {
         stopDemo();
-        stopMic();
-        clearTimeout(debounceTimer);
-        clearTimeout(imageTypingTimer);
-        audioQueue = [];
-        latestRequestId += 1;
-        latestImageReqId += 1;
+        stopMic({ discard: true });
+        cancelPendingInput();
         storyState = { ...INITIAL_STATE };
         storyHistory = [];
         storyPages = [];
